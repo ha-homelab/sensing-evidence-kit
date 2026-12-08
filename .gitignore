@@ -17,3 +17,5 @@ htmlcov/
 sessions/
 *-session/
 demo-output/
+
+AGENTS.md
