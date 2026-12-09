@@ -65,7 +65,7 @@ class AdapterTests(unittest.TestCase):
         adapter = EntityAdapter(config)
         config["receivers"][0]["room"] = "changed"
         self.assertEqual(adapter.CONFIG["receivers"][0]["room"], "zone_a")
-        for ttl in (0, -1, 301, True, float("nan"), float("inf")):
+        for ttl in (0, -1, 301, 10**400, True, float("nan"), float("inf")):
             config = configuration()
             config["ttl_seconds"] = ttl
             with self.subTest(ttl=ttl), self.assertRaises(ValueError):
@@ -120,6 +120,7 @@ class ClockAndInputTests(FixtureTest):
             ("clock_tolerance_seconds", float("inf")),
             ("clock_tolerance_seconds", True),
             ("clock_tolerance_seconds", 3),
+            ("clock_tolerance_seconds", 10**400),
             ("monotonic_ns", True),
             ("monotonic_ns", -1),
             ("host_id", ""),
@@ -129,6 +130,14 @@ class ClockAndInputTests(FixtureTest):
             metadata = {**self.metadata, key: value}
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 session.checked_time(self.capture[0], metadata)
+
+    def test_parser_recursion_failure_is_invalid_evidence(self):
+        # Parser recursion limits differ across Python builds and platforms.
+        with (
+            patch.object(session.json, "loads", side_effect=RecursionError),
+            self.assertRaisesRegex(ValueError, "nesting"),
+        ):
+            session.strict_json("{}")
 
     def test_foreign_host_boot_session_and_discontinuities_rejected(self):
         for key, value in (
@@ -170,6 +179,9 @@ class ClockAndInputTests(FixtureTest):
                     session.report(self.metadata, rows, self.labels, self.adapter)
 
     def test_contract_and_bindings_are_checked(self):
+        for key in ("transition_seconds", "max_sample_gap_seconds"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                session.report({**self.metadata, key: 10**400}, self.capture, self.labels, self.adapter)
         for key in ("resolver_sha256", "contract_sha256"):
             metadata = {**self.metadata, key: "f" * 64}
             with self.subTest(key=key), self.assertRaises(ValueError):
@@ -213,6 +225,16 @@ class ClockAndInputTests(FixtureTest):
 
 
 class CharacterizationTests(FixtureTest):
+    def test_future_timestamp_never_becomes_known_in_projected_interval(self):
+        state = self.capture[0]["states"]["binary_sensor.sample_a"]
+        captured = session.timestamp(self.capture[0]["observed_utc"])
+        state["last_reported"] = (captured + timedelta(seconds=0.5)).isoformat()
+        result = self.report()
+        values = result["trials"][0]["observations"]["sensor.zone_a_activity"]
+        self.assertEqual(values["known_seconds"], 14)
+        self.assertEqual(values["unknown_seconds"], 6)
+        self.assertEqual(result["diagnostic_snapshot_counts"]["sensor.zone_a_activity"]["unknown"], 3)
+
     def test_synthetic_metrics_preserve_unknown_time(self):
         result = self.report()
         values = result["trials"][0]["observations"]["sensor.zone_a_activity"]
@@ -265,6 +287,17 @@ class CharacterizationTests(FixtureTest):
 
 
 class JointTests(FixtureTest):
+    def test_boundary_after_terminal_is_rejected(self):
+        rows = self.producer_rows()
+        boundary = {**rows[-1], "kind": "runtime_boundary"}
+        boundary["monotonic_ns"] += 1_000_000_000
+        boundary["observed_utc"] = (
+            session.timestamp(boundary["observed_utc"]) + timedelta(seconds=1)
+        ).isoformat()
+        self.update_producer([*rows[:-1], boundary, rows[-1]])
+        with self.assertRaisesRegex(ValueError, "terminal"):
+            joint.analyze(self.files, self.adapter)
+
     def test_complete_diagnostic_never_validates_coverage(self):
         result = joint.analyze(self.files, self.adapter)
         self.assertEqual(result["diagnostic_status"], "complete")
@@ -378,7 +411,7 @@ class DemoTests(FixtureTest):
 
 
 class CaptureTests(FixtureTest):
-    def run_capture(self, fail_read=False):
+    def run_capture(self, fail_read=False, strict_tls=False):
         import asyncio
         from unittest.mock import AsyncMock, Mock
 
@@ -410,9 +443,18 @@ class CaptureTests(FixtureTest):
             client_context = AsyncMock()
             client_context.__aenter__.return_value = client
             fake_aiohttp = SimpleNamespace(
-                ClientSession=Mock(return_value=client_context), ClientTimeout=Mock()
+                ClientSession=Mock(return_value=client_context),
+                ClientTimeout=Mock(),
+                TraceConfig=Mock(),
+                TCPConnector=Mock(),
             )
-            args = SimpleNamespace(directory=path, origin="https://ha.example.invalid", seconds=1, interval=1)
+            args = SimpleNamespace(
+                directory=path,
+                origin="https://ha.example.invalid",
+                seconds=1,
+                interval=1,
+                strict_tls=strict_tls,
+            )
             base = {
                 k: self.capture[0][k]
                 for k in (
@@ -447,6 +489,10 @@ class CaptureTests(FixtureTest):
                         asyncio.run(session.capture(args, self.adapter))
                 else:
                     asyncio.run(session.capture(args, self.adapter))
+            if strict_tls:
+                context = fake_aiohttp.TCPConnector.call_args.kwargs["ssl"]
+                self.assertGreaterEqual(context.security_level, 3)
+                self.assertTrue(context.check_hostname)
             rows = session.rows(path / "capture.jsonl")
             self.assertNotIn("synthetic-auth-only", (path / "capture.jsonl").read_text())
             self.assertEqual([c.args[0]["type"] for c in ws.send_json.call_args_list], ["auth", "get_states"])
@@ -459,6 +505,105 @@ class CaptureTests(FixtureTest):
         self.assertEqual(set(rows[0]["states"]), {"binary_sensor.sample_a"})
         self.assertNotIn("secret_note", rows[0]["states"]["binary_sensor.sample_a"]["attributes"])
 
+    def test_strict_capture_uses_verified_context(self):
+        self.assertEqual(self.run_capture(strict_tls=True)[-1]["kind"], "complete")
+
     def test_read_failure_records_interruption(self):
         rows = self.run_capture(fail_read=True)
         self.assertEqual(rows[-1]["kind"], "interrupted")
+
+    def test_real_aiohttp_redirect_is_rejected_before_authentication(self):
+        import asyncio
+        from unittest.mock import Mock
+
+        import aiohttp
+
+        client_factory = aiohttp.ClientSession
+        base = {
+            key: self.capture[0][key]
+            for key in ("schema_version", "session_id", "host_id", "boot_id", "observed_utc", "monotonic_ns")
+        }
+        for status in (301, 302, 303, 307, 308):
+            for location in ("https://untrusted.example.invalid/api/websocket", "/another-websocket"):
+                with (
+                    self.subTest(status=status, location=location),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    path = Path(directory)
+                    session.write_json(path / "metadata.json", self.metadata)
+                    requests = []
+                    response = Mock(status=status, headers={"Location": location}, _raw_cookie_headers=())
+
+                    async def redirect(request, _handler):
+                        requests.append(request)
+                        response.url = request.url
+                        return response
+
+                    def client(**kwargs):
+                        return client_factory(**kwargs, middlewares=(redirect,))
+
+                    args = SimpleNamespace(
+                        directory=path, origin="https://ha.example.invalid", seconds=1, interval=1
+                    )
+                    with (
+                        patch.object(aiohttp, "ClientSession", side_effect=client),
+                        patch.dict("os.environ", {"HA_TOKEN": "synthetic-auth-only"}),
+                        patch.object(session, "new_record", return_value=base),
+                        self.assertRaisesRegex(ValueError, "redirects are not allowed"),
+                    ):
+                        asyncio.run(session.capture(args, self.adapter))
+                    self.assertEqual(len(requests), 1)
+                    self.assertEqual(str(requests[0].url), "wss://ha.example.invalid/api/websocket")
+                    self.assertNotIn("synthetic-auth-only", repr(dict(requests[0].headers)))
+                    # Redirect rejection must close the response; aiohttp may
+                    # also repeat this idempotent cleanup in its error handler.
+                    response.close.assert_called()
+                    self.assertFalse((path / "capture.jsonl").exists())
+
+    def test_strict_capture_rejects_http_before_reading_session(self):
+        import asyncio
+
+        args = SimpleNamespace(origin="http://ha.example.invalid", strict_tls=True)
+        with patch.object(session, "read_json") as read, self.assertRaisesRegex(ValueError, "HTTPS origin"):
+            asyncio.run(session.capture(args, self.adapter))
+        read.assert_not_called()
+
+    def test_token_provider_uses_same_strict_session_as_websocket(self):
+        import asyncio
+        import aiohttp
+
+        base = {
+            key: self.capture[0][key]
+            for key in ("schema_version", "session_id", "host_id", "boot_id", "observed_utc", "monotonic_ns")
+        }
+        clients = []
+
+        async def token_provider(client, origin):
+            self.assertEqual(origin, "https://ha.example.invalid")
+            self.assertGreaterEqual(client.connector._ssl.security_level, 3)
+            self.assertTrue(client.connector._ssl.check_hostname)
+            clients.append(client)
+            return "synthetic-token-only"
+
+        self.adapter.access_token = token_provider
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            session.write_json(path / "metadata.json", self.metadata)
+            args = SimpleNamespace(
+                directory=path, origin="https://ha.example.invalid", seconds=1, interval=1, strict_tls=True
+            )
+            with (
+                patch.dict("os.environ", {"HA_TOKEN": ""}),
+                patch.object(session, "new_record", return_value=base),
+                patch.object(
+                    aiohttp.ClientSession,
+                    "ws_connect",
+                    autospec=True,
+                    side_effect=ValueError("synthetic stop before network"),
+                ) as connect,
+                self.assertRaisesRegex(ValueError, "synthetic stop before network"),
+            ):
+                asyncio.run(session.capture(args, self.adapter))
+            self.assertEqual(len(clients), 1)
+            self.assertIs(connect.call_args.args[0], clients[0])
+            self.assertFalse((path / "capture.jsonl").exists())

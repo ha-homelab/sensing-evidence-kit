@@ -22,6 +22,8 @@ import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+from .tls import client_context
+
 MAX_FILE_BYTES = 256 * 1024 * 1024
 
 PHASES = ("empty_calibration", "still", "walking", "adjacent_target_empty", "empty_recovery")
@@ -90,9 +92,12 @@ def strict_json(text):
             invalid_constant(text)
         return value
 
-    return json.loads(
-        text, object_pairs_hook=pairs, parse_constant=invalid_constant, parse_float=finite_float
-    )
+    try:
+        return json.loads(
+            text, object_pairs_hook=pairs, parse_constant=invalid_constant, parse_float=finite_float
+        )
+    except RecursionError:
+        raise ValueError("Evidence JSON nesting exceeds the parser limit") from None
 
 
 def write_json(path, value):
@@ -143,7 +148,7 @@ def validate_anchor(metadata):
     if type(metadata.get("monotonic_ns")) is not int or not 0 <= metadata["monotonic_ns"] <= 2**64 - 1:
         raise ValueError("Invalid monotonic clock anchor")
     tolerance = metadata.get("clock_tolerance_seconds")
-    if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or not 0 < tolerance <= 2:
+    if type(tolerance) not in (int, float) or not 0 < tolerance <= 2 or not math.isfinite(tolerance):
         raise ValueError("Clock tolerance must be finite and in (0, 2] seconds")
 
 
@@ -282,6 +287,12 @@ def select_items(view, adapter):
     )
 
 
+async def reject_capture_redirect(_client, _context, params):
+    """Abort before a redirected socket can request the Home Assistant token."""
+    params.response.close()
+    raise ValueError("Home Assistant redirects are not allowed")
+
+
 async def capture(args, adapter):
     try:
         import aiohttp
@@ -298,12 +309,21 @@ async def capture(args, adapter):
         or url.fragment
     ):
         raise ValueError("Provide an HTTP(S) origin without credentials, path, query or fragment")
+    strict_tls = getattr(args, "strict_tls", False)
+    if strict_tls and url.scheme != "https":
+        raise ValueError("Strict TLS capture requires an HTTPS origin")
     origin = args.origin.rstrip("/")
     metadata = read_json(args.directory / "metadata.json")
     verify_contract(metadata, adapter)
     checked_time(new_record(metadata), metadata)
     token = os.environ.get("HA_TOKEN")
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as client:
+    trace = aiohttp.TraceConfig()
+    trace.on_request_redirect.append(reject_capture_redirect)
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=20),
+        trace_configs=[trace],
+        connector=aiohttp.TCPConnector(ssl=client_context(strict=strict_tls)),
+    ) as client:
         if not token:
             if not hasattr(adapter, "access_token"):
                 raise ValueError("Set HA_TOKEN in the environment for read-only recording")
@@ -397,7 +417,7 @@ def verify_contract(metadata, adapter):
     validate_anchor(metadata)
     for key, lower, upper in (("transition_seconds", 0, 300), ("max_sample_gap_seconds", 0.001, 60)):
         value = metadata.get(key)
-        if type(value) not in (int, float) or not math.isfinite(value) or not lower <= value <= upper:
+        if type(value) not in (int, float) or not lower <= value <= upper or not math.isfinite(value):
             raise ValueError("Invalid transition or sample-gap limit")
     if (
         metadata.get("schema_version") != 1
@@ -421,10 +441,16 @@ def as_states(sample):
             or not isinstance(value.get("attributes", {}), dict)
         ):
             raise ValueError("Invalid state record")
+        reported = timestamp(value.get("last_reported"))
+        captured = timestamp(sample.get("observed_utc"))
+        # A timestamp invalid at receipt must not become valid as the report
+        # projects this snapshot forward. Only a new sample can refresh it.
+        if reported is None or captured is None or reported > captured:
+            reported = datetime.min.replace(tzinfo=timezone.utc)
         result[key] = SimpleNamespace(
             state=value["state"],
             attributes=value.get("attributes", {}),
-            last_reported=timestamp(value.get("last_reported")) or datetime.min.replace(tzinfo=timezone.utc),
+            last_reported=reported,
         )
     return result
 
@@ -667,6 +693,9 @@ def main(adapter=None, argv=None):
     init.add_argument("--transition-seconds", type=positive_number, default=5)
     record = commands.add_parser("record", help="Read-only bounded HA snapshot capture; needs aiohttp")
     record.add_argument("--origin", required=True)
+    record.add_argument(
+        "--strict-tls", action="store_true", help="Require HTTPS and OpenSSL 3 security level at least 3"
+    )
     record.add_argument("--seconds", type=positive_number, required=True)
     record.add_argument("--interval", type=positive_number, default=2)
     label = commands.add_parser("mark", help="Append a human observation, independent of predictions")
